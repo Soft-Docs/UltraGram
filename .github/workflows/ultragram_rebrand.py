@@ -109,6 +109,14 @@ sub(JAVA / "messenger/SendMessagesHelper.java", A,
     "        if (desu.inugram.helpers.chat.RichCopyHelper.interceptForward(currentAccount, messages, peer, forwardFromMyName, hideCaption, notify, scheduleDate, scheduleRepeatPeriod, replyToTopMsg, video_timestamp, payStars, monoForumPeerId, suggestionParams)) {\n"
     "            return 0;\n        }\n" + A)
 
+# ---- no plugins: drop build references upstream leaves behind ------------------
+# settings.gradle always includes the plugin scanner module, which only exists in plugin builds
+resub(WT / "settings.gradle",
+      r"include ':InuPluginGuard'\r?\nproject\(':InuPluginGuard'\)\.projectDir = file\('\.\./src/plugin-guard'\)\r?\n", "")
+# plugin-engine helpers that sit outside the excluded plugin folders
+for name in ("PluginScanner", "TelegramEngineMirror", "EnginePackRepository", "InuExternalRuntime", "InuNativePackStager"):
+    (FORK / "helpers/update" / f"{name}.kt").unlink()
+
 # ---- settings entry: purple + gear ---------------------------------------
 sub(JAVA / "ui/SettingsActivity.java",
     "IconBackgroundColors.ENTINY.top, IconBackgroundColors.ENTINY.bottom, R.drawable.icon_settings_inu",
