@@ -73,6 +73,9 @@ jobs:
           max-size: 5G
 
       - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          # a stale restored cache must never decide what exists on Maven
+          cache-disabled: true
 
       - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
         with:
@@ -127,6 +130,7 @@ jobs:
           ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           CCACHE_COMPILERCHECK: content
           CCACHE_SLOPPINESS: time_macros,file_macro,include_file_mtime,include_file_ctime,locale,system_headers
+        shell: bash
         run: |
           export ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS="$KEY_ALIAS"
           export RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
@@ -135,7 +139,13 @@ jobs:
           export CCACHE_BASEDIR="$BASE/worktree-pluginless"
           echo 'org.gradle.jvmargs=-Xmx8192m -Dfile.encoding=UTF-8' >> ~/.gradle/gradle.properties
           cd "$BASE/worktree-pluginless"
-          ./gradlew --no-daemon :TMessagesProj_App:assembleRelease
+          # public Maven repositories fail now and then: retry, ignoring cached "not found" answers
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --refresh-dependencies :TMessagesProj_App:assembleRelease 2>&1 | tee "$RUNNER_TEMP/gradle.log"; then break; fi
+            if [ "$attempt" = 3 ] || ! grep -qE "Could not (find|resolve|GET|HEAD|download)" "$RUNNER_TEMP/gradle.log"; then exit 1; fi
+            echo "::warning::dependency download failed, retrying ($attempt/3)"
+            sleep 90
+          done
           VERSION=$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')
           mkdir -p "$GITHUB_WORKSPACE/out"
           APK="$GITHUB_WORKSPACE/out/UltraGram-arm64-$VERSION-$INU_BUILD.apk"
