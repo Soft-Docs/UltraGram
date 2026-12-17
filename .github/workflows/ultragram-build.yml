@@ -1,0 +1,166 @@
+name: Build UltraGram (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Post the APK to @UItraGram (this is what in-app updates read)"
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark as beta (only for users with 'Catch beta updates')"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ultragram-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ENTINY_REF: a50885e
+  SCRIPTS: ${{ github.workspace }}/.github/workflows
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 10G /ug-swapfile
+          sudo chmod 600 /ug-swapfile
+          sudo mkswap /ug-swapfile
+          sudo swapon /ug-swapfile
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Fetch the pinned base
+        run: |
+          git config --global user.email ci@ultragram
+          git config --global user.name "UltraGram CI"
+          git clone --filter=blob:none https://github.com/entinyGram/android.git "$RUNNER_TEMP/base"
+          git -C "$RUNNER_TEMP/base" checkout "$ENTINY_REF"
+          echo "BASE=$RUNNER_TEMP/base" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python packages
+        run: pip install pillow==11.3.0 telethon==1.40.0
+
+      - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d
+        with:
+          key: ultragram-arm64
+          max-size: 5G
+
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: >-
+            platforms;android-36
+            build-tools;36.0.0
+            cmake;3.31.6
+            cmake;3.22.1
+            ndk;27.2.12479018
+            ndk;29.0.14206865
+
+      - name: Apply patches (pluginless)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          python3 -c 'import json,os; d=json.loads(os.environ["GOOGLE_SERVICES_JSON"]); assert any(c["client_info"]["android_client_info"]["package_name"]=="hermes.messenger" for c in d["client"]), "google-services.json has no hermes.messenger client"'
+          printf '%s' "$GOOGLE_SERVICES_JSON" > "$BASE/src/google-services.json"
+          python3 "$SCRIPTS/ultragram_rebrand.py" prepare "$BASE"
+          cd "$BASE"
+          cargo run --release --locked --manifest-path tools/entiny/Cargo.toml -- setup --ci --pluginless
+
+      - name: Apply UltraGram branding
+        env:
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          DONATE_TON: ${{ vars.DONATE_TON }}
+          DONATE_EVM: ${{ vars.DONATE_EVM }}
+          DONATE_SOLANA: ${{ vars.DONATE_SOLANA }}
+          DONATE_TRON: ${{ vars.DONATE_TRON }}
+          DONATE_BITCOIN: ${{ vars.DONATE_BITCOIN }}
+        run: python3 "$SCRIPTS/ultragram_rebrand.py" apply "$BASE"
+
+      - name: Rust target for the wallet engine
+        run: |
+          cd "$BASE/worktree-pluginless/TMessagesProj/jni/gram-wallet"
+          rustup target add aarch64-linux-android
+
+      - name: Decode keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.keystore"
+          alias=$(keytool -list -v -keystore "$RUNNER_TEMP/release.keystore" -storepass:env KEYSTORE_PASSWORD | sed -n 's/^Alias name: //p' | head -n1)
+          test -n "$alias"
+          echo "KEY_ALIAS=$alias" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: time_macros,file_macro,include_file_mtime,include_file_ctime,locale,system_headers
+        run: |
+          export ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS="$KEY_ALIAS"
+          export RELEASE_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          export COMMIT_ID="$GITHUB_SHA" INU_BUILD_TYPE=release ABI_FILTERS=arm64-v8a
+          export INU_BUILD=$(( $(date -u +%Y%m%d) * 100 + GITHUB_RUN_NUMBER % 100 ))
+          export CCACHE_BASEDIR="$BASE/worktree-pluginless"
+          echo 'org.gradle.jvmargs=-Xmx8192m -Dfile.encoding=UTF-8' >> ~/.gradle/gradle.properties
+          cd "$BASE/worktree-pluginless"
+          ./gradlew --no-daemon :TMessagesProj_App:assembleRelease
+          VERSION=$(sed -n 's/^APP_VERSION_NAME=//p' gradle.properties | tr -d '\r')
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          APK="$GITHUB_WORKSPACE/out/UltraGram-arm64-$VERSION-$INU_BUILD.apk"
+          cp TMessagesProj_App/build/outputs/apk/release/app.apk "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK"
+          if unzip -Z1 "$APK" 'lib/*' | grep -v '^lib/arm64-v8a/'; then echo "::error::non-arm64 libraries in APK"; exit 1; fi
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Wipe keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: UltraGram-arm64-v8a
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Publish to the updates channel
+        if: ${{ inputs.publish }}
+        env:
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TG_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          NUMBER: ${{ github.run_number }}
+        run: python3 "$SCRIPTS/ultragram_publish.py" "$APK"
