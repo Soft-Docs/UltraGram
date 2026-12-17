@@ -87,6 +87,28 @@ jobs:
             ndk;27.2.12479018
             ndk;29.0.14206865
 
+      - name: UltraGram fixes (send ring + publish channel)
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          d = os.environ["SCRIPTS"]
+          # 1) keep Telegram's own dashed ring (send_outline.xml): stop replacing it with a glyph-shaped PNG
+          p = d + "/ultragram_rebrand.py"
+          s = open(p, encoding="utf-8").read()
+          line = 'png("send_outline", logo.outline(155, 136))\n'
+          if s.count(line) != 1:
+              sys.exit("ERROR: send_outline line not found in ultragram_rebrand.py")
+          open(p, "w", encoding="utf-8").write(s.replace(line, ""))
+          # 2) the bot posts the build to the test channel
+          p = d + "/ultragram_publish.py"
+          s = open(p, encoding="utf-8").read()
+          old = 'CHANNEL = "UItraGram"'
+          if s.count(old) != 1:
+              sys.exit("ERROR: CHANNEL not found in ultragram_publish.py")
+          open(p, "w", encoding="utf-8").write(s.replace(old, 'CHANNEL = "UItraGram1"'))
+          print("pre-fixes applied")
+          PY
+
       - name: Apply patches (pluginless)
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
@@ -107,6 +129,87 @@ jobs:
           DONATE_TRON: ${{ vars.DONATE_TRON }}
           DONATE_BITCOIN: ${{ vars.DONATE_BITCOIN }}
         run: python3 "$SCRIPTS/ultragram_rebrand.py" apply "$BASE"
+
+      - name: UltraGram crash fix (feed search paging)
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          wt = os.environ["BASE"] + "/worktree-pluginless/TMessagesProj/src/main/java/org/telegram"
+          # The rebrand step drops three feed hunks that all add loadMoreSearchResults() but re-adds only one.
+          # The other two (scroll listener and checkScrollForLoad) still call HashtagSearchController with the
+          # feed search type -> RuntimeException "Unknown search type". Re-add them.
+          p = wt + "/ui/ChatActivity.java"
+          s = open(p, encoding="utf-8").read()
+          pat = re.compile(
+              r"(?m)^(?P<i>[ ]+)waitingForLoad\.add\(lastLoadIndex\);\n"
+              r"(?P=i)(?P<call>HashtagSearchController\.getInstance\(currentAccount\)\.searchHashtag\(searchingHashtag, classGuid, searchType, lastLoadIndex\+\+\);)\n")
+          def fix(m):
+              i = m["i"]
+              return (i + "waitingForLoad.add(lastLoadIndex);\n" + i + "if (isFeedSearch()) {\n" +
+                      i + "    inu_feedHost.loadMoreSearchResults();\n" + i + "} else {\n" +
+                      i + "    " + m["call"] + "\n" + i + "}\n")
+          s, n = pat.subn(fix, s)
+          if n != 2:
+              sys.exit(f"ERROR ChatActivity: expected 2 feed paging sites, found {n}")
+          open(p, "w", encoding="utf-8").write(s)
+          # safety net: an unexpected search type must never kill the app
+          p = wt + "/messenger/HashtagSearchController.java"
+          s = open(p, encoding="utf-8").read()
+          old = 'throw new RuntimeException("Unknown search type");'
+          if s.count(old) == 1:
+              s = s.replace(old, "return myMessagesSearch;")
+              open(p, "w", encoding="utf-8").write(s)
+          else:
+              print("::warning::HashtagSearchController safety net not applied")
+          print("crash fix applied")
+          PY
+
+      - name: UltraGram version label + chat-hiding safeguard
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, pathlib
+          wt = pathlib.Path(os.environ["BASE"]) / "worktree-pluginless"
+          # 1) version shows only "13.4.6": no "-<commit>" suffix in Active sessions / About
+          pat = re.compile(r'verName\s*=\s*"\$\{APP_VERSION_NAME\}\$\{commitId != null \? "-\$\{commitId\.take\(7\)\}" : \'\'\}"')
+          hits = 0
+          for f in wt.rglob("*.gradle"):
+              t = f.read_text(encoding="utf-8")
+              n, c = pat.subn('verName = "${APP_VERSION_NAME}"', t)
+              if c:
+                  f.write_text(n, encoding="utf-8")
+                  hits += c
+          if hits < 1:
+              sys.exit("ERROR: verName line not found in any build.gradle")
+          print(f"version label fixed ({hits})")
+          # 2) a failed delete request (HTTP 400) must never hide a group or channel for good;
+          #    only user dialogs (deleted accounts) may be hidden locally
+          p = wt / "TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java"
+          t = p.read_text(encoding="utf-8")
+          old = "if (error != null && error.code == 400 && onlyHistory == 0) {\n                        desu.inugram.helpers.dialogs.HiddenDialogsHelper.hide("
+          new = "if (error != null && error.code == 400 && onlyHistory == 0 && did > 0) {\n                        desu.inugram.helpers.dialogs.HiddenDialogsHelper.hide("
+          if t.count(old) == 1:
+              p.write_text(t.replace(old, new), encoding="utf-8")
+              print("hide safeguard applied")
+          else:
+              print("::warning::hide safeguard not applied")
+          # 3) channels joined recently vanish after a restart: the repair skipped joined channels that are also
+          #    in News, and only re-ran when an earlier attempt was pending. Repair them on every connect.
+          t = p.read_text(encoding="utf-8")
+          old = "chat.min || chat.in_news || chat.access_hash == 0"
+          if t.count(old) == 1:
+              p.write_text(t.replace(old, "chat.min || chat.access_hash == 0"), encoding="utf-8")
+              print("joined-channel repair widened")
+          else:
+              print("::warning::joined-channel repair not widened")
+          k = pathlib.Path(os.environ["BASE"]) / "src/fork/helpers/dialogs/JoinedChannelRepair.kt"
+          t = k.read_text(encoding="utf-8")
+          old = "        if (retryGeneration[account] != InuHooks.slotGeneration(account)) return\n        retryGeneration[account] = -1L\n"
+          if t.count(old) == 1:
+              k.write_text(t.replace(old, "        retryGeneration[account] = -1L\n"), encoding="utf-8")
+              print("repair runs on every connect")
+          else:
+              print("::warning::connect repair not changed")
+          PY
 
       - name: Rust target for the wallet engine
         run: |
